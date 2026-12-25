@@ -37,8 +37,10 @@ add these repository secrets:
   logging without trades.
 
 Manual workflow runs default to dry-run mode; explicitly setting `dry_run` to
-`false` authorizes one sandbox strategy pass. Scheduled runs submit orders only
-when the enable secret above is `true`.
+`false` authorizes one sandbox strategy pass. Dry runs still need `MFP_API_KEY`
+to read authenticated market data, but they do not need `MFP_ACCOUNT_ID` or
+submit orders. Scheduled runs submit orders only when the enable secret above
+is `true`.
 
 Only trusted people should have write access to this public repository: a person
 able to change its workflow could potentially expose configured secrets.
@@ -72,9 +74,8 @@ size step. It does not add a stop-loss, indicator filter, or
 confirmation delay. A 98%-equity order can still be rejected if fees or
 provider rules require additional collateral.
 
-The official docs were unavailable during implementation, so the runner's API
-paths and schemas were cross-checked against an indexed OpenAPI copy and an
-independent connector reference, not verified against the live official spec.
-The sandbox workflow is **not active until all three secrets above are set**.
-Review the API contract and the initial Actions logs before relying on it. Never
-share API keys or account credentials in an issue or chat message.
+The position-reversal endpoint has been exercised successfully in the sandbox,
+but GitHub Actions remains a best-effort scheduler rather than a continuously
+running trading service. Orders require a valid sandbox key, the correct
+sandbox account ID, and `ENABLE_SANDBOX_TRADING=true`. Never share API keys or
+account credentials in an issue or chat message.

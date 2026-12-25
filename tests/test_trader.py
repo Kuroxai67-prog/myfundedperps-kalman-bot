@@ -19,23 +19,27 @@ from bot.trader import (
 
 
 class TraderSafetyTests(unittest.TestCase):
-    def test_forced_manual_dry_run_never_needs_or_uses_trade_secrets(self) -> None:
+    def test_forced_manual_dry_run_never_submits_orders(self) -> None:
         output = StringIO()
         with (
             patch.dict(
                 os.environ,
-                {"FORCE_DRY_RUN": "true", "MFP_API_KEY": "fp_test_"},
+                {"FORCE_DRY_RUN": "true", "MFP_API_KEY": "fp_test_market_key"},
                 clear=True,
             ),
             patch(
                 "bot.trader.latest_signal",
                 return_value=Signal(1, 123456, Decimal("60000")),
             ),
+            patch("bot.trader.SandboxApi") as api_client,
+            patch("bot.trader.trade_signal") as submit_trade,
             redirect_stdout(output),
         ):
             self.assertEqual(main(), 0)
 
         self.assertIn("Manual dry run", output.getvalue())
+        api_client.assert_not_called()
+        submit_trade.assert_not_called()
 
     def test_manual_non_dry_run_authorizes_one_sandbox_strategy_pass(self) -> None:
         output = StringIO()
