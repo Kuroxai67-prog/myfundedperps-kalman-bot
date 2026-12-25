@@ -185,27 +185,32 @@ def _check_no_working_orders(api: SandboxApi) -> None:
         raise BotError("A BTCUSDT order is still working; waiting instead of duplicating it.")
 
 
-def _check_account_and_market(api: SandboxApi) -> tuple[dict, dict]:
-    try:
-        account = api.get(f"/v1/accounts/{quote(api.account_id, safe='')}")
-    except BotError as exc:
-        if "HTTP 404" not in str(exc):
-            raise
-        accounts = api.get("/v1/accounts")
-        if not isinstance(accounts, list):
-            raise BotError("MyFundedPerps returned an invalid account list.")
-        if not any(
-            isinstance(candidate, dict) and candidate.get("id") == api.account_id
-            for candidate in accounts
-        ):
-            raise BotError(
-                "MFP_ACCOUNT_ID is not visible in the accounts available to this sandbox key. "
-                "Use the account `id`, not its account number."
-            ) from exc
+def _resolve_account_id(api: SandboxApi) -> None:
+    accounts = api.get("/v1/accounts")
+    if not isinstance(accounts, list):
+        raise BotError("MyFundedPerps returned an invalid account list.")
+    matches = [
+        candidate
+        for candidate in accounts
+        if isinstance(candidate, dict)
+        and (
+            candidate.get("id") == api.account_id
+            or candidate.get("account_number") == api.account_id
+        )
+    ]
+    if len(matches) != 1:
         raise BotError(
-            "The account is listed for this key, but its detail lookup returned HTTP 404. "
-            "No order was sent; check the official API contract."
-        ) from exc
+            "MFP_ACCOUNT_ID must exactly match one sandbox account's API id or account number."
+        )
+    resolved_id = matches[0].get("id")
+    if not isinstance(resolved_id, str) or not resolved_id:
+        raise BotError("MyFundedPerps account list has no usable account id.")
+    api.account_id = resolved_id
+
+
+def _check_account_and_market(api: SandboxApi) -> tuple[dict, dict]:
+    _resolve_account_id(api)
+    account = api.get(f"/v1/accounts/{quote(api.account_id, safe='')}")
     if account.get("status") != "active":
         raise BotError("Sandbox account is not active.")
     market = api.get(f"/v1/markets/{quote(MARKET_ID, safe='')}")

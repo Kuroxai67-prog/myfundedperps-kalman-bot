@@ -11,7 +11,6 @@ from bot.trader import (
     BotError,
     SandboxApi,
     Signal,
-    _check_account_and_market,
     latest_signal,
     main,
     size_for_equity,
@@ -93,7 +92,7 @@ class TraderSafetyTests(unittest.TestCase):
         with self.assertRaisesRegex(BotError, "fp_test_"):
             SandboxApi("not-a-real-key", "account")
 
-    def test_account_404_does_not_leak_or_guess_account_identity(self) -> None:
+    def test_unknown_account_selector_fails_without_guessing(self) -> None:
         class FakeApi:
             account_id = "configured-account"
 
@@ -105,8 +104,8 @@ class TraderSafetyTests(unittest.TestCase):
                     return [{"id": "different-account", "account_number": "hidden"}]
                 raise AssertionError(f"Unexpected API read: {path}")
 
-        with self.assertRaisesRegex(BotError, "Use the account `id`"):
-            _check_account_and_market(FakeApi())
+        with self.assertRaisesRegex(BotError, "match one sandbox account"):
+            trade_signal(FakeApi(), Signal(1, 1, Decimal("1")))
 
     def test_position_size_uses_available_balance_and_rounds_down(self) -> None:
         self.assertEqual(
@@ -126,12 +125,17 @@ class TraderSafetyTests(unittest.TestCase):
 
     def test_flat_account_submits_sandbox_order_for_current_direction(self) -> None:
         class FakeApi:
-            account_id = "sandbox-account"
+            account_id = "sandbox-account-number"
 
             def __init__(self):
                 self.orders = []
 
             def get(self, path, *, params=None):
+                if path == "/v1/accounts":
+                    return [{
+                        "id": "sandbox-account-id",
+                        "account_number": "sandbox-account-number",
+                    }]
                 if path.startswith("/v1/accounts/"):
                     return {
                         "status": "active",
@@ -179,6 +183,7 @@ class TraderSafetyTests(unittest.TestCase):
         self.assertEqual(body["size"], 0.016)
         self.assertEqual(body["leverage"], 1)
         self.assertEqual(body["margin_mode"], "cross")
+        self.assertEqual(body["account_id"], "sandbox-account-id")
         self.assertEqual(key, "kalman-123456-buy")
 
     def test_opposite_signal_closes_then_reverses_position(self) -> None:
@@ -197,6 +202,11 @@ class TraderSafetyTests(unittest.TestCase):
                 self.mutations = []
 
             def get(self, path, *, params=None):
+                if path == "/v1/accounts":
+                    return [{
+                        "id": "sandbox-account",
+                        "account_number": "sandbox-number",
+                    }]
                 if path.startswith("/v1/accounts/"):
                     return {
                         "status": "active",

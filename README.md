@@ -31,7 +31,7 @@ chat. In the repository, open **Settings → Secrets and variables → Actions**
 add these repository secrets:
 
 - `MFP_API_KEY`: your sandbox key (must begin with `fp_test_`)
-- `MFP_ACCOUNT_ID`: the sandbox account ID
+- `MFP_ACCOUNT_ID`: the sandbox account's API `id` or exact account number
 - `ENABLE_SANDBOX_TRADING`: set to `true` only when you want scheduled jobs to
   submit sandbox orders. Leave it unset or set it to another value for signal
   logging without trades.
