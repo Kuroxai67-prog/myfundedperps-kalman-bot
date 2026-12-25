@@ -55,7 +55,12 @@ socket.addEventListener("message", (event) => {
   socket.close();
 });
 
-socket.addEventListener("error", () => fail("Market-data WebSocket connection failed."));
-socket.addEventListener("close", () => {
-  if (!finished) fail("Market-data WebSocket closed before returning candles.");
+socket.addEventListener("error", (event) => {
+  const detail = typeof event.message === "string" ? ` ${event.message}` : "";
+  fail(`Market-data WebSocket connection failed.${detail}`);
+});
+socket.addEventListener("close", (event) => {
+  if (!finished) {
+    fail(`Market-data WebSocket closed before returning candles (code ${event.code}).`);
+  }
 });
