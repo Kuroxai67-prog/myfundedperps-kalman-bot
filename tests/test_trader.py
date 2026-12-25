@@ -37,6 +37,32 @@ class TraderSafetyTests(unittest.TestCase):
 
         self.assertIn("Manual dry run", output.getvalue())
 
+    def test_manual_non_dry_run_authorizes_one_sandbox_strategy_pass(self) -> None:
+        output = StringIO()
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "FORCE_DRY_RUN": "false",
+                    "GITHUB_EVENT_NAME": "workflow_dispatch",
+                    "MFP_API_KEY": "fp_test_",
+                    "MFP_ACCOUNT_ID": "sandbox-account",
+                },
+                clear=True,
+            ),
+            patch(
+                "bot.trader.latest_signal",
+                return_value=Signal(1, 123456, Decimal("60000")),
+            ),
+            patch("bot.trader.SandboxApi") as client,
+            patch("bot.trader.trade_signal", return_value="sandbox order submitted"),
+            redirect_stdout(output),
+        ):
+            self.assertEqual(main(), 0)
+
+        client.assert_called_once_with("fp_test_", "sandbox-account")
+        self.assertIn("sandbox order submitted", output.getvalue())
+
     def test_signal_uses_only_closed_market_stream_candles(self) -> None:
         candles = [
             {

@@ -285,7 +285,11 @@ def main() -> int:
         if os.environ.get("FORCE_DRY_RUN", "").lower() == "true":
             print("Manual dry run: no sandbox orders submitted.")
             return 0
-        if os.environ.get("ENABLE_SANDBOX_TRADING", "").lower() != "true":
+        manual_trade = os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+        if (
+            os.environ.get("ENABLE_SANDBOX_TRADING", "").lower() != "true"
+            and not manual_trade
+        ):
             print("Trading disabled: set the ENABLE_SANDBOX_TRADING Actions secret to true to enable sandbox orders.")
             return 0
         account_id = os.environ.get("MFP_ACCOUNT_ID", "")

@@ -36,8 +36,9 @@ add these repository secrets:
   submit sandbox orders. Leave it unset or set it to another value for signal
   logging without trades.
 
-Manual workflow runs default to dry-run mode. Scheduled runs use the enable
-secret above.
+Manual workflow runs default to dry-run mode; explicitly setting `dry_run` to
+`false` authorizes one sandbox strategy pass. Scheduled runs submit orders only
+when the enable secret above is `true`.
 
 Only trusted people should have write access to this public repository: a person
 able to change its workflow could potentially expose configured secrets.
