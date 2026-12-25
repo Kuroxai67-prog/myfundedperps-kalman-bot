@@ -145,10 +145,12 @@ def latest_signal(now_ms: int | None = None) -> Signal:
 
 
 def size_for_equity(available_balance: Decimal, price: Decimal, size_step: Decimal) -> Decimal:
-    """Use all available collateral at 1x, rounded down to the market size step."""
+    """Use 98% of total equity at 1x, rounded down to the market size step."""
     if available_balance <= 0 or price <= 0 or size_step <= 0:
         raise BotError("Account balance, price, and market size step must be positive.")
-    units = (available_balance / price / size_step).to_integral_value(rounding=ROUND_FLOOR)
+    units = (
+        available_balance * Decimal("0.98") / price / size_step
+    ).to_integral_value(rounding=ROUND_FLOOR)
     size = units * size_step
     if size <= 0:
         raise BotError("Account balance is too small for the market's minimum size step.")
@@ -294,7 +296,12 @@ def trade_signal(api: SandboxApi, signal: Signal) -> str:
     risk = account.get("risk")
     if not isinstance(risk, dict) or risk.get("marks_complete") is not True:
         raise BotError("Account risk snapshot is incomplete; refusing to size a new position.")
-    available = Decimal(str(risk.get("available_balance", 0)))
+    equity_value = risk.get("equity")
+    available = (
+        Decimal(str(equity_value))
+        if equity_value is not None
+        else Decimal(str(risk.get("available_balance", 0)))
+    )
     initial_quote = _quote(api)
     mid = initial_quote.get("mid")
     if mid is None:

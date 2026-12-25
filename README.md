@@ -44,8 +44,8 @@ Only trusted people should have write access to this public repository: a person
 able to change its workflow could potentially expose configured secrets.
 The bot refuses live API keys and uses only the sandbox API host.
 
-Using 100% of available equity at 1x cross margin can still lose the account's
-equity. Fees, funding, slippage, and liquidation rules apply. This project does
+Using 98% of total equity at 1x cross margin can still lose a substantial part
+of the account's equity. Fees, funding, slippage, and liquidation rules apply. This project does
 not add a stop-loss or any extra entry filters.
 
 ## Run the indicator tests
@@ -64,9 +64,9 @@ from MyFundedPerps' public market-data WebSocket, the indicator defaults, and
 the latest confirmed direction. It opens in that
 direction when flat and closes/reverses when an opposite direction is observed.
 Execution uses MyFundedPerps sandbox market/account/position/order endpoints,
-1x cross margin, and sizes from the account's available balance rounded down to
-the market size step. It does not add a stop-loss, indicator filter, or
-confirmation delay. A full-balance order can still be rejected if fees or
+1x cross margin, and sizes from 98% of total equity rounded down to the market
+size step. It does not add a stop-loss, indicator filter, or
+confirmation delay. A 98%-equity order can still be rejected if fees or
 provider rules require additional collateral.
 
 The official docs were unavailable during implementation, so the runner's API

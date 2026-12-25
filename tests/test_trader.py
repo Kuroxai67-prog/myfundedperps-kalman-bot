@@ -113,6 +113,12 @@ class TraderSafetyTests(unittest.TestCase):
             Decimal("0.016"),
         )
 
+    def test_position_size_reserves_two_percent_of_equity(self) -> None:
+        self.assertEqual(
+            size_for_equity(Decimal("10000"), Decimal("60000"), Decimal("0.001")),
+            Decimal("0.163"),
+        )
+
     def test_invalid_size_inputs_fail_closed(self) -> None:
         for balance, price, step in [
             (Decimal("0"), Decimal("1"), Decimal("0.001")),
