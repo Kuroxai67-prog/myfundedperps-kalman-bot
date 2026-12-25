@@ -30,6 +30,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
+      - name: Install WebSocket client
+        run: npm ci
       - name: Reconcile latest confirmed signal
         env:
           ENABLE_SANDBOX_TRADING: ${{ secrets.ENABLE_SANDBOX_TRADING }}

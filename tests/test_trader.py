@@ -22,7 +22,11 @@ class TraderSafetyTests(unittest.TestCase):
     def test_forced_manual_dry_run_never_needs_or_uses_trade_secrets(self) -> None:
         output = StringIO()
         with (
-            patch.dict(os.environ, {"FORCE_DRY_RUN": "true"}, clear=True),
+            patch.dict(
+                os.environ,
+                {"FORCE_DRY_RUN": "true", "MFP_API_KEY": "fp_test_"},
+                clear=True,
+            ),
             patch(
                 "bot.trader.latest_signal",
                 return_value=Signal(1, 123456, Decimal("60000")),

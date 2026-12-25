@@ -49,8 +49,8 @@ not add a stop-loss or any extra entry filters.
 
 ## Run the indicator tests
 
-Tests require Python 3.11 or later. The trading runner also uses Node.js 22's
-built-in WebSocket client; no third-party packages are needed.
+Tests require Python 3.11 or later. The trading runner uses Node.js 22 and the
+`ws` package to authenticate its WebSocket connection.
 
 ```sh
 python -m unittest discover -s tests -v

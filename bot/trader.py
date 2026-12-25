@@ -276,6 +276,9 @@ def trade_signal(api: SandboxApi, signal: Signal) -> str:
 
 def main() -> int:
     try:
+        api_key = os.environ.get("MFP_API_KEY", "")
+        if not api_key.startswith("fp_test_"):
+            raise BotError("Set a sandbox API key beginning with fp_test_ as MFP_API_KEY.")
         signal = latest_signal()
         direction = "LONG" if signal.direction == 1 else "SHORT"
         print(f"Confirmed 5m Kalman direction: {direction}; bar close: {signal.bar_close_time}")
@@ -285,10 +288,9 @@ def main() -> int:
         if os.environ.get("ENABLE_SANDBOX_TRADING", "").lower() != "true":
             print("Trading disabled: set the ENABLE_SANDBOX_TRADING Actions secret to true to enable sandbox orders.")
             return 0
-        api_key = os.environ.get("MFP_API_KEY", "")
         account_id = os.environ.get("MFP_ACCOUNT_ID", "")
-        if not api_key or not account_id:
-            raise BotError("Set MFP_API_KEY and MFP_ACCOUNT_ID as Actions secrets before enabling trading.")
+        if not account_id:
+            raise BotError("Set MFP_ACCOUNT_ID as an Actions secret before enabling trading.")
         api = SandboxApi(api_key, account_id)
         print(trade_signal(api, signal))
         return 0
