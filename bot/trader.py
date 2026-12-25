@@ -186,7 +186,26 @@ def _check_no_working_orders(api: SandboxApi) -> None:
 
 
 def _check_account_and_market(api: SandboxApi) -> tuple[dict, dict]:
-    account = api.get(f"/v1/accounts/{quote(api.account_id, safe='')}")
+    try:
+        account = api.get(f"/v1/accounts/{quote(api.account_id, safe='')}")
+    except BotError as exc:
+        if "HTTP 404" not in str(exc):
+            raise
+        accounts = api.get("/v1/accounts")
+        if not isinstance(accounts, list):
+            raise BotError("MyFundedPerps returned an invalid account list.")
+        if not any(
+            isinstance(candidate, dict) and candidate.get("id") == api.account_id
+            for candidate in accounts
+        ):
+            raise BotError(
+                "MFP_ACCOUNT_ID is not visible in the accounts available to this sandbox key. "
+                "Use the account `id`, not its account number."
+            ) from exc
+        raise BotError(
+            "The account is listed for this key, but its detail lookup returned HTTP 404. "
+            "No order was sent; check the official API contract."
+        ) from exc
     if account.get("status") != "active":
         raise BotError("Sandbox account is not active.")
     market = api.get(f"/v1/markets/{quote(MARKET_ID, safe='')}")

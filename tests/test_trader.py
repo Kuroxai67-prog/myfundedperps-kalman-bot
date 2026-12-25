@@ -11,6 +11,7 @@ from bot.trader import (
     BotError,
     SandboxApi,
     Signal,
+    _check_account_and_market,
     latest_signal,
     main,
     size_for_equity,
@@ -91,6 +92,21 @@ class TraderSafetyTests(unittest.TestCase):
     def test_sandbox_rejects_non_test_key(self) -> None:
         with self.assertRaisesRegex(BotError, "fp_test_"):
             SandboxApi("not-a-real-key", "account")
+
+    def test_account_404_does_not_leak_or_guess_account_identity(self) -> None:
+        class FakeApi:
+            account_id = "configured-account"
+
+            @staticmethod
+            def get(path, *, params=None):
+                if path.startswith("/v1/accounts/"):
+                    raise BotError("MyFundedPerps account lookup failed: HTTP 404")
+                if path == "/v1/accounts":
+                    return [{"id": "different-account", "account_number": "hidden"}]
+                raise AssertionError(f"Unexpected API read: {path}")
+
+        with self.assertRaisesRegex(BotError, "Use the account `id`"):
+            _check_account_and_market(FakeApi())
 
     def test_position_size_uses_available_balance_and_rounds_down(self) -> None:
         self.assertEqual(
