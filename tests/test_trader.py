@@ -92,6 +92,21 @@ class TraderSafetyTests(unittest.TestCase):
         with self.assertRaisesRegex(BotError, "fp_test_"):
             SandboxApi("not-a-real-key", "account")
 
+    def test_post_error_names_operation_without_exposing_resource_id(self) -> None:
+        api = SandboxApi("fp_test_placeholder", "sandbox-account")
+        with patch(
+            "bot.trader._json_request",
+            side_effect=BotError("API request failed with HTTP 404 (not_found)"),
+        ):
+            with self.assertRaisesRegex(BotError, "position reversal failed") as raised:
+                api.post(
+                    "/v1/positions/private-position-id/reverse",
+                    {"expected_price": 60000},
+                    "test-idempotency-key",
+                )
+
+        self.assertNotIn("private-position-id", str(raised.exception))
+
     def test_unknown_account_selector_fails_without_guessing(self) -> None:
         class FakeApi:
             account_id = "configured-account"
@@ -192,7 +207,7 @@ class TraderSafetyTests(unittest.TestCase):
         self.assertEqual(body["account_id"], "sandbox-account-id")
         self.assertEqual(key, "kalman-123456-buy")
 
-    def test_opposite_signal_closes_then_reverses_position(self) -> None:
+    def test_opposite_signal_uses_provider_position_reverse_endpoint(self) -> None:
         class FakeApi:
             account_id = "sandbox-account"
 
@@ -240,8 +255,6 @@ class TraderSafetyTests(unittest.TestCase):
 
             def post(self, path, body, idempotency_key):
                 self.mutations.append((path, body, idempotency_key))
-                if path.endswith("/close"):
-                    self.position = None
                 return {"id": f"test-order-{len(self.mutations)}"}
 
         api = FakeApi()
@@ -250,12 +263,13 @@ class TraderSafetyTests(unittest.TestCase):
             Signal(direction=-1, bar_close_time=654321, price=Decimal("60000")),
         )
 
-        self.assertIn("sandbox short market order", message)
-        self.assertEqual(len(api.mutations), 2)
-        self.assertTrue(api.mutations[0][0].endswith("/position-1/close"))
-        self.assertEqual(api.mutations[1][0], "/v1/orders")
-        self.assertEqual(api.mutations[1][1]["side"], "sell")
-        self.assertEqual(api.mutations[1][1]["margin_mode"], "cross")
+        self.assertIn("sandbox reversal to short", message)
+        self.assertIn("reverses the existing position size", message)
+        self.assertEqual(len(api.mutations), 1)
+        path, body, key = api.mutations[0]
+        self.assertEqual(path, "/v1/positions/position-1/reverse")
+        self.assertEqual(body["expected_price"], 60000.0)
+        self.assertEqual(key, "kalman-654321-reverse-position-1")
 
 
 if __name__ == "__main__":

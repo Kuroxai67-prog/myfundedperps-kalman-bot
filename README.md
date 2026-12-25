@@ -62,7 +62,10 @@ python -m unittest discover -s tests -v
 The strategy uses closed Binance BTCUSDT perpetual 5-minute candles received
 from MyFundedPerps' public market-data WebSocket, the indicator defaults, and
 the latest confirmed direction. It opens in that
-direction when flat and closes/reverses when an opposite direction is observed.
+direction when flat and uses MyFundedPerps' dedicated position-reverse API when
+an opposite direction is observed. The provider's reverse operation preserves
+the existing position size (it submits twice that size to close and reopen on
+the opposite side); it does not recalculate the 98% size during a reversal.
 Execution uses MyFundedPerps sandbox market/account/position/order endpoints,
 1x cross margin, and sizes from 98% of total equity rounded down to the market
 size step. It does not add a stop-loss, indicator filter, or

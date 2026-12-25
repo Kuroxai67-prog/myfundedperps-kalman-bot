@@ -48,7 +48,17 @@ def _json_request(url: str, *, headers: dict[str, str] | None = None,
         with build_opener(_NoRedirect).open(request, timeout=20) as response:
             payload = json.loads(response.read())
     except HTTPError as exc:
-        raise BotError(f"API request failed with HTTP {exc.code}") from exc
+        error_code = None
+        try:
+            error_payload = json.loads(exc.read())
+            if isinstance(error_payload, dict) and isinstance(error_payload.get("error"), dict):
+                candidate = error_payload["error"].get("code")
+                if isinstance(candidate, str) and candidate.replace("_", "").isalnum():
+                    error_code = candidate
+        except (OSError, json.JSONDecodeError):
+            pass
+        suffix = f" ({error_code})" if error_code else ""
+        raise BotError(f"API request failed with HTTP {exc.code}{suffix}") from exc
     except (URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
         raise BotError(f"API request failed: {type(exc).__name__}") from exc
     if not isinstance(payload, (dict, list)):
@@ -90,12 +100,18 @@ class SandboxApi:
         return response["data"]
 
     def post(self, path: str, body: dict, idempotency_key: str) -> dict:
-        response = _json_request(
-            SANDBOX_API + path,
-            headers={**self.headers, "Content-Type": "application/json",
-                     "Idempotency-Key": idempotency_key},
-            body=body,
-        )
+        try:
+            response = _json_request(
+                SANDBOX_API + path,
+                headers={**self.headers, "Content-Type": "application/json",
+                         "Idempotency-Key": idempotency_key},
+                body=body,
+            )
+        except BotError as exc:
+            operation = "position reversal" if path.endswith("/reverse") else (
+                "position close" if path.endswith("/close") else "order placement"
+            )
+            raise BotError(f"MyFundedPerps {operation} failed: {exc}") from exc
         if not isinstance(response, dict) or not isinstance(response.get("data"), dict):
             raise BotError("MyFundedPerps returned an unexpected order response.")
         return response["data"]
@@ -144,12 +160,12 @@ def latest_signal(now_ms: int | None = None) -> Signal:
     return Signal(points[-1].direction, bars[-1][0], Decimal(str(bars[-1][1].close)))
 
 
-def size_for_equity(available_balance: Decimal, price: Decimal, size_step: Decimal) -> Decimal:
+def size_for_equity(equity: Decimal, price: Decimal, size_step: Decimal) -> Decimal:
     """Use 98% of total equity at 1x, rounded down to the market size step."""
-    if available_balance <= 0 or price <= 0 or size_step <= 0:
+    if equity <= 0 or price <= 0 or size_step <= 0:
         raise BotError("Account balance, price, and market size step must be positive.")
     units = (
-        available_balance * Decimal("0.98") / price / size_step
+        equity * Decimal("0.98") / price / size_step
     ).to_integral_value(rounding=ROUND_FLOOR)
     size = units * size_step
     if size <= 0:
@@ -274,30 +290,31 @@ def trade_signal(api: SandboxApi, signal: Signal) -> str:
         position_id = position.get("id")
         if not isinstance(position_id, str) or not position_id:
             raise BotError("Open position has no usable identity.")
-        close_price = _quote(api).get("mid")
-        if close_price is None or Decimal(str(close_price)) <= 0:
-            raise BotError("No valid execution midpoint is available to close the old position.")
-        close_id = f"kalman-{signal.bar_close_time}-close-{position_id}"
-        api.post(
-            f"/v1/positions/{quote(position_id, safe='')}/close",
-            {"client_order_id": close_id, "type": "market",
-             "expected_price": float(Decimal(str(close_price)))},
-            idempotency_key=close_id,
+        if (Decimal(str(position.get("leverage", 0))) != Decimal("1")
+                or position.get("margin_mode") != "cross"):
+            raise BotError("Existing position is not 1x cross; refusing to reverse it.")
+        expected_price = _quote(api).get("mid")
+        if expected_price is None or Decimal(str(expected_price)) <= 0:
+            raise BotError("No valid execution midpoint is available to reverse the position.")
+        reverse_id = f"kalman-{signal.bar_close_time}-reverse-{position_id}"
+        order = api.post(
+            f"/v1/positions/{quote(position_id, safe='')}/reverse",
+            {
+                "client_order_id": reverse_id,
+                "expected_price": float(Decimal(str(expected_price))),
+            },
+            idempotency_key=reverse_id,
         )
-        deadline = time.monotonic() + 15
-        while time.monotonic() < deadline:
-            if _one_market_position(api) is None:
-                break
-            time.sleep(1)
-        else:
-            raise BotError("Close was submitted, but the old position is still open; no reverse order sent.")
-        account = api.get(f"/v1/accounts/{quote(api.account_id, safe='')}")
+        return (
+            f"Submitted sandbox reversal to {desired} (order "
+            f"{order.get('id', 'accepted')}); MyFundedPerps reverses the existing position size."
+        )
 
     risk = account.get("risk")
     if not isinstance(risk, dict) or risk.get("marks_complete") is not True:
         raise BotError("Account risk snapshot is incomplete; refusing to size a new position.")
     equity_value = risk.get("equity")
-    available = (
+    equity = (
         Decimal(str(equity_value))
         if equity_value is not None
         else Decimal(str(risk.get("available_balance", 0)))
@@ -310,7 +327,7 @@ def trade_signal(api: SandboxApi, signal: Signal) -> str:
     step = Decimal(str(market.get("size_step", 0)))
     minimum = Decimal(str(market.get("min_size", 0)))
     minimum_notional = Decimal(str(market.get("min_notional", 0)))
-    size = size_for_equity(available, price, step)
+    size = size_for_equity(equity, price, step)
     if size < minimum or size * price < minimum_notional:
         raise BotError("Available collateral does not meet market minimum size or notional.")
     firm_quote = _quote(api, side, size)
