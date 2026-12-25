@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import subprocess
 import sys
 import time
 from dataclasses import dataclass
 from decimal import Decimal, ROUND_FLOOR
+from email.utils import parsedate_to_datetime
+from datetime import datetime, timezone
+from typing import Callable
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urlparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from bot.kalman import Candle, calculate
@@ -21,6 +25,17 @@ MARKET_ID = "binance|BTCUSDT"
 
 class BotError(RuntimeError):
     """An expected failure that must stop the run without placing an order."""
+
+
+class ApiRequestError(BotError):
+    """An API failure with enough context to decide whether a retry is safe."""
+
+    def __init__(self, message: str, *, status: int | None = None,
+                 retry_after: float | None = None, ambiguous: bool = False) -> None:
+        super().__init__(message)
+        self.status = status
+        self.retry_after = retry_after
+        self.ambiguous = ambiguous
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -36,7 +51,9 @@ class Signal:
 
 
 def _json_request(url: str, *, headers: dict[str, str] | None = None,
-                  body: dict | None = None) -> dict | list:
+                  body: dict | None = None, retries: int = 0) -> dict | list:
+    if body is not None:
+        retries = 0
     data = None if body is None else json.dumps(body, separators=(",", ":")).encode()
     request = Request(
         url,
@@ -44,30 +61,67 @@ def _json_request(url: str, *, headers: dict[str, str] | None = None,
         headers={"Accept": "application/json", **(headers or {})},
         method="GET" if data is None else "POST",
     )
-    try:
-        with build_opener(_NoRedirect).open(request, timeout=20) as response:
-            payload = json.loads(response.read())
-    except HTTPError as exc:
-        error_code = None
+    for attempt in range(retries + 1):
         try:
-            error_payload = json.loads(exc.read())
-            if isinstance(error_payload, dict) and isinstance(error_payload.get("error"), dict):
-                candidate = error_payload["error"].get("code")
-                if isinstance(candidate, str) and candidate.replace("_", "").isalnum():
-                    error_code = candidate
-        except (OSError, json.JSONDecodeError):
-            pass
-        suffix = f" ({error_code})" if error_code else ""
-        raise BotError(f"API request failed with HTTP {exc.code}{suffix}") from exc
-    except (URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
-        raise BotError(f"API request failed: {type(exc).__name__}") from exc
-    if not isinstance(payload, (dict, list)):
-        raise BotError("API returned an unexpected response")
-    return payload
+            with build_opener(_NoRedirect).open(request, timeout=20) as response:
+                payload = json.loads(response.read())
+        except HTTPError as exc:
+            error_code = None
+            try:
+                error_payload = json.loads(exc.read())
+                if isinstance(error_payload, dict) and isinstance(error_payload.get("error"), dict):
+                    candidate = error_payload["error"].get("code")
+                    if isinstance(candidate, str) and candidate.replace("_", "").isalnum():
+                        error_code = candidate
+            except (OSError, json.JSONDecodeError):
+                pass
+            suffix = f" ({error_code})" if error_code else ""
+            retry_after = None
+            retry_header = exc.headers.get("Retry-After") if exc.headers else None
+            if retry_header:
+                try:
+                    retry_after = max(0.0, float(retry_header))
+                except ValueError:
+                    try:
+                        retry_at = parsedate_to_datetime(retry_header)
+                        retry_after = max(
+                            0.0,
+                            (retry_at - datetime.now(timezone.utc)).total_seconds(),
+                        )
+                    except (TypeError, ValueError, OverflowError):
+                        retry_after = None
+            retryable = exc.code == 429 or 500 <= exc.code <= 599
+            if retryable and attempt < retries:
+                delay = min(retry_after if retry_after is not None else 2**attempt, 30.0)
+                time.sleep(delay)
+                continue
+            raise ApiRequestError(
+                f"API request failed with HTTP {exc.code}{suffix}",
+                status=exc.code,
+                retry_after=retry_after,
+                ambiguous=body is not None and exc.code >= 500,
+            ) from exc
+        except (URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
+            if attempt < retries:
+                time.sleep(min(2**attempt, 30))
+                continue
+            raise ApiRequestError(
+                f"API request failed: {type(exc).__name__}",
+                ambiguous=body is not None,
+            ) from exc
+        if not isinstance(payload, (dict, list)):
+            raise ApiRequestError("API returned an unexpected response")
+        return payload
+    raise ApiRequestError("API request retry loop ended unexpectedly")
 
 
 class SandboxApi:
     def __init__(self, api_key: str, account_id: str) -> None:
+        if (
+            urlparse(SANDBOX_API).scheme != "https"
+            or urlparse(SANDBOX_API).hostname != "sandbox.myfundedperpetuals.com"
+        ):
+            raise BotError("Trading API endpoint is not the fixed MyFundedPerps sandbox host.")
         if not api_key.startswith("fp_test_"):
             raise BotError("Sandbox trading requires an API key beginning with fp_test_.")
         if not account_id.strip():
@@ -80,7 +134,7 @@ class SandboxApi:
         if params:
             url += "?" + urlencode(params)
         try:
-            response = _json_request(url, headers=self.headers)
+            response = _json_request(url, headers=self.headers, retries=3)
         except BotError as exc:
             if path.startswith("/v1/accounts/"):
                 resource = "account lookup"
@@ -139,7 +193,7 @@ def latest_signal(now_ms: int | None = None) -> Signal:
     if not isinstance(candles, list):
         raise BotError("MyFundedPerps returned an unexpected candle response.")
     now_ms = int(time.time() * 1000) if now_ms is None else now_ms
-    bars: list[tuple[int, Candle]] = []
+    bars_by_close: dict[int, Candle] = {}
     for row in candles:
         if not isinstance(row, dict):
             raise BotError("MyFundedPerps returned a malformed candle.")
@@ -148,14 +202,33 @@ def latest_signal(now_ms: int | None = None) -> Signal:
             raise BotError("MyFundedPerps returned candles for a different market or timeframe.")
         try:
             close_time = int(row["closeTime"])
-            candle = Candle(float(row["high"]), float(row["low"]), float(row["close"]))
+            high = float(row["high"])
+            low = float(row["low"])
+            close = float(row["close"])
         except (KeyError, TypeError, ValueError) as exc:
             raise BotError("MyFundedPerps returned a malformed candle.") from exc
+        if (close_time + 1) % (5 * 60 * 1000) != 0:
+            raise BotError("MyFundedPerps returned a candle with an invalid 5-minute close time.")
+        if (
+            not all(math.isfinite(value) and value > 0 for value in (high, low, close))
+            or high < low
+            or not low <= close <= high
+        ):
+            raise BotError("MyFundedPerps returned invalid candle prices.")
+        candle = Candle(high, low, close)
         if close_time < now_ms:
-            bars.append((close_time, candle))
+            previous = bars_by_close.get(close_time)
+            if previous is not None and previous != candle:
+                raise BotError("MyFundedPerps returned conflicting candles for one close time.")
+            bars_by_close[close_time] = candle
+    bars = sorted(bars_by_close.items())
     if len(bars) < 15:
         raise BotError("Not enough closed 5-minute candles to initialize the indicator.")
-    bars.sort(key=lambda bar: bar[0])
+    if any(
+        bars[index][0] - bars[index - 1][0] != 5 * 60 * 1000
+        for index in range(1, len(bars))
+    ):
+        raise BotError("MyFundedPerps candle history contains a missing 5-minute candle.")
     points = calculate([bar for _, bar in bars])
     return Signal(points[-1].direction, bars[-1][0], Decimal(str(bars[-1][1].close)))
 
@@ -253,9 +326,12 @@ def _quote(api: SandboxApi, side: str | None = None, size: Decimal | None = None
 
 
 def _submit_order(api: SandboxApi, signal: Signal, side: str,
-                  size: Decimal, expected_price: Decimal) -> dict:
+                  size: Decimal, expected_price: Decimal,
+                  before_order: Callable[[str], None] | None = None) -> dict:
     suffix = "buy" if side == "buy" else "sell"
     identity = f"kalman-{signal.bar_close_time}-{suffix}"
+    if before_order:
+        before_order(identity)
     return api.post(
         "/v1/orders",
         {
@@ -273,12 +349,41 @@ def _submit_order(api: SandboxApi, signal: Signal, side: str,
     )
 
 
-def trade_signal(api: SandboxApi, signal: Signal) -> str:
+def _position_log_fields(position: dict | None) -> dict:
+    if position is None:
+        return {"side": "flat", "size": None, "leverage": None, "margin_mode": None}
+    return {
+        "side": position.get("side"),
+        "size": position.get("size"),
+        "leverage": position.get("leverage"),
+        "margin_mode": position.get("margin_mode"),
+        "status": position.get("status", "open"),
+    }
+
+
+def _order_log_fields(order: dict, side: str) -> dict:
+    return {
+        "order_id": order.get("id"),
+        "status": order.get("status"),
+        "side": order.get("side", side),
+        "size": order.get("size"),
+    }
+
+
+def trade_signal(
+    api: SandboxApi,
+    signal: Signal,
+    *,
+    before_order: Callable[[str], None] | None = None,
+    on_event: Callable[..., None] | None = None,
+) -> str:
     account, market = _check_account_and_market(api)
     _check_no_working_orders(api)
     position = _one_market_position(api)
     desired = "long" if signal.direction == 1 else "short"
     side = "buy" if desired == "long" else "sell"
+    if on_event:
+        on_event("position_reconciled", **_position_log_fields(position))
 
     if position and position.get("side") == desired:
         if (Decimal(str(position.get("leverage", 0))) != Decimal("1")
@@ -296,7 +401,9 @@ def trade_signal(api: SandboxApi, signal: Signal) -> str:
         expected_price = _quote(api).get("mid")
         if expected_price is None or Decimal(str(expected_price)) <= 0:
             raise BotError("No valid execution midpoint is available to reverse the position.")
-        reverse_id = f"kalman-{signal.bar_close_time}-reverse-{position_id}"
+        reverse_id = f"kalman-{signal.bar_close_time}-reverse"
+        if before_order:
+            before_order(reverse_id)
         order = api.post(
             f"/v1/positions/{quote(position_id, safe='')}/reverse",
             {
@@ -305,6 +412,8 @@ def trade_signal(api: SandboxApi, signal: Signal) -> str:
             },
             idempotency_key=reverse_id,
         )
+        if on_event:
+            on_event("order_response", action="reverse", **_order_log_fields(order, side))
         return (
             f"Submitted sandbox reversal to {desired} (order "
             f"{order.get('id', 'accepted')}); MyFundedPerps reverses the existing position size."
@@ -333,7 +442,9 @@ def trade_signal(api: SandboxApi, signal: Signal) -> str:
     firm_quote = _quote(api, side, size)
     if firm_quote.get("fillable") is not True:
         raise BotError("The execution quote says this full-balance order is not fillable.")
-    order = _submit_order(api, signal, side, size, price)
+    order = _submit_order(api, signal, side, size, price, before_order)
+    if on_event:
+        on_event("order_response", action="open", **_order_log_fields(order, side))
     return f"Submitted sandbox {desired} market order for {size} BTC (order {order.get('id', 'accepted')})."
 
 

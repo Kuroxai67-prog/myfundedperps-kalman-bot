@@ -37,5 +37,5 @@ jobs:
           ENABLE_SANDBOX_TRADING: ${{ secrets.ENABLE_SANDBOX_TRADING }}
           MFP_API_KEY: ${{ secrets.MFP_API_KEY }}
           MFP_ACCOUNT_ID: ${{ secrets.MFP_ACCOUNT_ID }}
-          FORCE_DRY_RUN: ${{ inputs.dry_run }}
+          FORCE_DRY_RUN: ${{ github.event_name == 'schedule' || inputs.dry_run }}
         run: python -m bot.trader

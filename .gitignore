@@ -1,6 +1,12 @@
 __pycache__/
 *.py[cod]
 node_modules/
+data/
+*.db
+*.sqlite
+*.sqlite3
+*.sqlite3-*
+*.lock
 .env
 .env.*
 !.env.example
