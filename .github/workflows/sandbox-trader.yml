@@ -4,6 +4,12 @@ on:
   schedule:
     - cron: "*/5 * * * *"
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Print the signal without submitting sandbox orders"
+        required: false
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -21,9 +27,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
       - name: Reconcile latest confirmed signal
         env:
           ENABLE_SANDBOX_TRADING: ${{ secrets.ENABLE_SANDBOX_TRADING }}
           MFP_API_KEY: ${{ secrets.MFP_API_KEY }}
           MFP_ACCOUNT_ID: ${{ secrets.MFP_ACCOUNT_ID }}
+          FORCE_DRY_RUN: ${{ inputs.dry_run }}
         run: python -m bot.trader

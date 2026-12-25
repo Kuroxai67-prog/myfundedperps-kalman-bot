@@ -36,6 +36,9 @@ add these repository secrets:
   submit sandbox orders. Leave it unset or set it to another value for signal
   logging without trades.
 
+Manual workflow runs default to dry-run mode. Scheduled runs use the enable
+secret above.
+
 Only trusted people should have write access to this public repository: a person
 able to change its workflow could potentially expose configured secrets.
 The bot refuses live API keys and uses only the sandbox API host.
@@ -46,7 +49,8 @@ not add a stop-loss or any extra entry filters.
 
 ## Run the indicator tests
 
-Requires Python 3.11 or later; no third-party packages are needed.
+Tests require Python 3.11 or later. The trading runner also uses Node.js 22's
+built-in WebSocket client; no third-party packages are needed.
 
 ```sh
 python -m unittest discover -s tests -v
@@ -54,8 +58,9 @@ python -m unittest discover -s tests -v
 
 ## Trading behavior and limitations
 
-The strategy uses closed Binance BTCUSDT perpetual 5-minute candles, the
-indicator defaults, and the latest confirmed direction. It opens in that
+The strategy uses closed Binance BTCUSDT perpetual 5-minute candles received
+from MyFundedPerps' public market-data WebSocket, the indicator defaults, and
+the latest confirmed direction. It opens in that
 direction when flat and closes/reverses when an opposite direction is observed.
 Execution uses MyFundedPerps sandbox market/account/position/order endpoints,
 1x cross margin, and sizes from the account's available balance rounded down to

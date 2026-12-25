@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import time
 from dataclasses import dataclass
@@ -15,10 +16,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 from bot.kalman import Candle, calculate
 
 SANDBOX_API = "https://sandbox.myfundedperpetuals.com"
-BINANCE_KLINES = "https://fapi.binance.com/fapi/v1/klines"
 MARKET_ID = "binance|BTCUSDT"
-SYMBOL = "BTCUSDT"
-HISTORY_LIMIT = 1500
 
 
 class BotError(RuntimeError):
@@ -89,23 +87,44 @@ class SandboxApi:
 
 
 def latest_signal(now_ms: int | None = None) -> Signal:
-    """Get Binance BTCUSDT 5-minute candles and use only closed bars."""
-    url = BINANCE_KLINES + "?" + urlencode(
-        {"symbol": SYMBOL, "interval": "5m", "limit": HISTORY_LIMIT}
-    )
-    response = _json_request(url)
-    if not isinstance(response, list):
-        raise BotError("Binance returned an unexpected candle response.")
+    """Get Binance BTCUSDT candles from MyFundedPerps' public market stream."""
+    try:
+        response = subprocess.run(
+            ["node", "bot/fetch_candles.mjs"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise BotError(f"Could not retrieve market candles: {type(exc).__name__}") from exc
+    if response.returncode != 0:
+        reason = response.stderr.strip()[:300]
+        raise BotError(f"Could not retrieve MyFundedPerps candles: {reason or 'market stream failed'}.")
+    try:
+        candles = json.loads(response.stdout)
+    except json.JSONDecodeError as exc:
+        raise BotError("MyFundedPerps returned malformed candle data.") from exc
+    if not isinstance(candles, list):
+        raise BotError("MyFundedPerps returned an unexpected candle response.")
     now_ms = int(time.time() * 1000) if now_ms is None else now_ms
     bars: list[tuple[int, Candle]] = []
-    for row in response:
-        if not isinstance(row, list) or len(row) < 7:
-            raise BotError("Binance returned a malformed candle.")
-        open_time, close_time = int(row[0]), int(row[6])
+    for row in candles:
+        if not isinstance(row, dict):
+            raise BotError("MyFundedPerps returned a malformed candle.")
+        if (row.get("provider") != "binance" or row.get("symbol") != "BTCUSDT"
+                or row.get("interval") != "5m"):
+            raise BotError("MyFundedPerps returned candles for a different market or timeframe.")
+        try:
+            close_time = int(row["closeTime"])
+            candle = Candle(float(row["high"]), float(row["low"]), float(row["close"]))
+        except (KeyError, TypeError, ValueError) as exc:
+            raise BotError("MyFundedPerps returned a malformed candle.") from exc
         if close_time < now_ms:
-            bars.append((close_time, Candle(float(row[2]), float(row[3]), float(row[4]))))
+            bars.append((close_time, candle))
     if len(bars) < 15:
         raise BotError("Not enough closed 5-minute candles to initialize the indicator.")
+    bars.sort(key=lambda bar: bar[0])
     points = calculate([bar for _, bar in bars])
     return Signal(points[-1].direction, bars[-1][0], Decimal(str(bars[-1][1].close)))
 
@@ -260,6 +279,9 @@ def main() -> int:
         signal = latest_signal()
         direction = "LONG" if signal.direction == 1 else "SHORT"
         print(f"Confirmed 5m Kalman direction: {direction}; bar close: {signal.bar_close_time}")
+        if os.environ.get("FORCE_DRY_RUN", "").lower() == "true":
+            print("Manual dry run: no sandbox orders submitted.")
+            return 0
         if os.environ.get("ENABLE_SANDBOX_TRADING", "").lower() != "true":
             print("Trading disabled: set the ENABLE_SANDBOX_TRADING Actions secret to true to enable sandbox orders.")
             return 0

@@ -1,10 +1,63 @@
+import json
+import os
 import unittest
+from contextlib import redirect_stdout
 from decimal import Decimal
+from io import StringIO
+from types import SimpleNamespace
+from unittest.mock import patch
 
-from bot.trader import BotError, SandboxApi, Signal, size_for_equity, trade_signal
+from bot.trader import (
+    BotError,
+    SandboxApi,
+    Signal,
+    latest_signal,
+    main,
+    size_for_equity,
+    trade_signal,
+)
 
 
 class TraderSafetyTests(unittest.TestCase):
+    def test_forced_manual_dry_run_never_needs_or_uses_trade_secrets(self) -> None:
+        output = StringIO()
+        with (
+            patch.dict(os.environ, {"FORCE_DRY_RUN": "true"}, clear=True),
+            patch(
+                "bot.trader.latest_signal",
+                return_value=Signal(1, 123456, Decimal("60000")),
+            ),
+            redirect_stdout(output),
+        ):
+            self.assertEqual(main(), 0)
+
+        self.assertIn("Manual dry run", output.getvalue())
+
+    def test_signal_uses_only_closed_market_stream_candles(self) -> None:
+        candles = [
+            {
+                "openTime": index * 300000,
+                "closeTime": (index + 1) * 300000 - 1,
+                "provider": "binance",
+                "symbol": "BTCUSDT",
+                "interval": "5m",
+                "high": str(100 + index),
+                "low": str(98 + index),
+                "close": str(99 + index),
+            }
+            for index in range(20)
+        ]
+        completed = SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps(candles),
+            stderr="",
+        )
+        with patch("bot.trader.subprocess.run", return_value=completed) as run:
+            signal = latest_signal(now_ms=7_000_000)
+
+        self.assertEqual(signal.bar_close_time, 5_999_999)
+        run.assert_called_once()
+
     def test_sandbox_rejects_non_test_key(self) -> None:
         with self.assertRaisesRegex(BotError, "fp_test_"):
             SandboxApi("not-a-real-key", "account")
