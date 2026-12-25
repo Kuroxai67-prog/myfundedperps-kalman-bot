@@ -69,7 +69,22 @@ class SandboxApi:
         url = SANDBOX_API + path
         if params:
             url += "?" + urlencode(params)
-        response = _json_request(url, headers=self.headers)
+        try:
+            response = _json_request(url, headers=self.headers)
+        except BotError as exc:
+            if path.startswith("/v1/accounts/"):
+                resource = "account lookup"
+            elif path.startswith("/v1/markets/") and path.endswith("/quote"):
+                resource = "market quote"
+            elif path.startswith("/v1/markets/"):
+                resource = "market lookup"
+            elif path == "/v1/positions":
+                resource = "open positions lookup"
+            elif path == "/v1/orders":
+                resource = "working orders lookup"
+            else:
+                resource = "API read"
+            raise BotError(f"MyFundedPerps {resource} failed: {exc}") from exc
         if not isinstance(response, dict) or not isinstance(response.get("data"), (dict, list)):
             raise BotError("MyFundedPerps returned an unexpected response shape.")
         return response["data"]
