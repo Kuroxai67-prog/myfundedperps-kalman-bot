@@ -1,0 +1,279 @@
+"""Best-effort sandbox runner. Live environments and keys are not supported."""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import time
+from dataclasses import dataclass
+from decimal import Decimal, ROUND_FLOOR
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote, urlencode
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+from bot.kalman import Candle, calculate
+
+SANDBOX_API = "https://sandbox.myfundedperpetuals.com"
+BINANCE_KLINES = "https://fapi.binance.com/fapi/v1/klines"
+MARKET_ID = "binance|BTCUSDT"
+SYMBOL = "BTCUSDT"
+HISTORY_LIMIT = 1500
+
+
+class BotError(RuntimeError):
+    """An expected failure that must stop the run without placing an order."""
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+@dataclass(frozen=True)
+class Signal:
+    direction: int
+    bar_close_time: int
+    price: Decimal
+
+
+def _json_request(url: str, *, headers: dict[str, str] | None = None,
+                  body: dict | None = None) -> dict | list:
+    data = None if body is None else json.dumps(body, separators=(",", ":")).encode()
+    request = Request(
+        url,
+        data=data,
+        headers={"Accept": "application/json", **(headers or {})},
+        method="GET" if data is None else "POST",
+    )
+    try:
+        with build_opener(_NoRedirect).open(request, timeout=20) as response:
+            payload = json.loads(response.read())
+    except HTTPError as exc:
+        raise BotError(f"API request failed with HTTP {exc.code}") from exc
+    except (URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
+        raise BotError(f"API request failed: {type(exc).__name__}") from exc
+    if not isinstance(payload, (dict, list)):
+        raise BotError("API returned an unexpected response")
+    return payload
+
+
+class SandboxApi:
+    def __init__(self, api_key: str, account_id: str) -> None:
+        if not api_key.startswith("fp_test_"):
+            raise BotError("Sandbox trading requires an API key beginning with fp_test_.")
+        if not account_id.strip():
+            raise BotError("MFP_ACCOUNT_ID is required for sandbox trading.")
+        self.account_id = account_id.strip()
+        self.headers = {"Authorization": f"Bearer {api_key}"}
+
+    def get(self, path: str, *, params: dict[str, str] | None = None) -> dict:
+        url = SANDBOX_API + path
+        if params:
+            url += "?" + urlencode(params)
+        response = _json_request(url, headers=self.headers)
+        if not isinstance(response, dict) or not isinstance(response.get("data"), (dict, list)):
+            raise BotError("MyFundedPerps returned an unexpected response shape.")
+        return response["data"]
+
+    def post(self, path: str, body: dict, idempotency_key: str) -> dict:
+        response = _json_request(
+            SANDBOX_API + path,
+            headers={**self.headers, "Content-Type": "application/json",
+                     "Idempotency-Key": idempotency_key},
+            body=body,
+        )
+        if not isinstance(response, dict) or not isinstance(response.get("data"), dict):
+            raise BotError("MyFundedPerps returned an unexpected order response.")
+        return response["data"]
+
+
+def latest_signal(now_ms: int | None = None) -> Signal:
+    """Get Binance BTCUSDT 5-minute candles and use only closed bars."""
+    url = BINANCE_KLINES + "?" + urlencode(
+        {"symbol": SYMBOL, "interval": "5m", "limit": HISTORY_LIMIT}
+    )
+    response = _json_request(url)
+    if not isinstance(response, list):
+        raise BotError("Binance returned an unexpected candle response.")
+    now_ms = int(time.time() * 1000) if now_ms is None else now_ms
+    bars: list[tuple[int, Candle]] = []
+    for row in response:
+        if not isinstance(row, list) or len(row) < 7:
+            raise BotError("Binance returned a malformed candle.")
+        open_time, close_time = int(row[0]), int(row[6])
+        if close_time < now_ms:
+            bars.append((close_time, Candle(float(row[2]), float(row[3]), float(row[4]))))
+    if len(bars) < 15:
+        raise BotError("Not enough closed 5-minute candles to initialize the indicator.")
+    points = calculate([bar for _, bar in bars])
+    return Signal(points[-1].direction, bars[-1][0], Decimal(str(bars[-1][1].close)))
+
+
+def size_for_equity(available_balance: Decimal, price: Decimal, size_step: Decimal) -> Decimal:
+    """Use all available collateral at 1x, rounded down to the market size step."""
+    if available_balance <= 0 or price <= 0 or size_step <= 0:
+        raise BotError("Account balance, price, and market size step must be positive.")
+    units = (available_balance / price / size_step).to_integral_value(rounding=ROUND_FLOOR)
+    size = units * size_step
+    if size <= 0:
+        raise BotError("Account balance is too small for the market's minimum size step.")
+    return size
+
+
+def _one_market_position(api: SandboxApi) -> dict | None:
+    positions = api.get(
+        "/v1/positions",
+        params={"account_id": api.account_id, "status": "open"},
+    )
+    if not isinstance(positions, list):
+        raise BotError("MyFundedPerps returned an invalid open-positions list.")
+    open_positions = [
+        p for p in positions
+        if isinstance(p, dict) and p.get("status", "open") == "open"
+    ]
+    unexpected = [p for p in open_positions if p.get("market_id") != MARKET_ID]
+    if unexpected:
+        raise BotError("Other open account positions found; refusing to allocate the full balance.")
+    if len(open_positions) > 1:
+        raise BotError("Multiple BTCUSDT positions found; manual reconciliation is required.")
+    return open_positions[0] if open_positions else None
+
+
+def _check_no_working_orders(api: SandboxApi) -> None:
+    orders = api.get(
+        "/v1/orders",
+        params={"account_id": api.account_id, "status": "working", "limit": "100"},
+    )
+    if not isinstance(orders, list):
+        raise BotError("MyFundedPerps returned an invalid working-orders response.")
+    if any(isinstance(o, dict) and o.get("market_id") == MARKET_ID for o in orders):
+        raise BotError("A BTCUSDT order is still working; waiting instead of duplicating it.")
+
+
+def _check_account_and_market(api: SandboxApi) -> tuple[dict, dict]:
+    account = api.get(f"/v1/accounts/{quote(api.account_id, safe='')}")
+    if account.get("status") != "active":
+        raise BotError("Sandbox account is not active.")
+    market = api.get(f"/v1/markets/{quote(MARKET_ID, safe='')}")
+    if market.get("market_id") != MARKET_ID or market.get("provider") != "binance":
+        raise BotError("The API market identity does not match the configured Binance BTCUSDT market.")
+    if market.get("trading_enabled") is not True:
+        raise BotError("The sandbox market is not explicitly marked trading-enabled.")
+    if Decimal(str(market.get("max_leverage", 0))) < Decimal("1"):
+        raise BotError("The market does not allow the requested 1x leverage.")
+    return account, market
+
+
+def _quote(api: SandboxApi, side: str | None = None, size: Decimal | None = None) -> dict:
+    path = f"/v1/markets/{quote(MARKET_ID, safe='')}/quote"
+    params = None
+    if side is not None and size is not None:
+        params = {"side": side, "size": str(size)}
+    result = api.get(path, params=params)
+    if result.get("status") != "ok":
+        raise BotError("MyFundedPerps did not return a valid execution quote.")
+    return result
+
+
+def _submit_order(api: SandboxApi, signal: Signal, side: str,
+                  size: Decimal, expected_price: Decimal) -> dict:
+    suffix = "buy" if side == "buy" else "sell"
+    identity = f"kalman-{signal.bar_close_time}-{suffix}"
+    return api.post(
+        "/v1/orders",
+        {
+            "client_order_id": identity,
+            "type": "market",
+            "account_id": api.account_id,
+            "market_id": MARKET_ID,
+            "side": side,
+            "size": float(size),
+            "expected_price": float(expected_price),
+            "leverage": 1,
+            "margin_mode": "cross",
+        },
+        idempotency_key=identity,
+    )
+
+
+def trade_signal(api: SandboxApi, signal: Signal) -> str:
+    account, market = _check_account_and_market(api)
+    _check_no_working_orders(api)
+    position = _one_market_position(api)
+    desired = "long" if signal.direction == 1 else "short"
+    side = "buy" if desired == "long" else "sell"
+
+    if position and position.get("side") == desired:
+        if (Decimal(str(position.get("leverage", 0))) != Decimal("1")
+                or position.get("margin_mode") != "cross"):
+            raise BotError("Existing position is not 1x cross; refusing to alter it.")
+        return f"Hold {desired}; latest confirmed 5m Kalman direction is unchanged."
+
+    if position:
+        position_id = position.get("id")
+        if not isinstance(position_id, str) or not position_id:
+            raise BotError("Open position has no usable identity.")
+        close_price = _quote(api).get("mid")
+        if close_price is None or Decimal(str(close_price)) <= 0:
+            raise BotError("No valid execution midpoint is available to close the old position.")
+        close_id = f"kalman-{signal.bar_close_time}-close-{position_id}"
+        api.post(
+            f"/v1/positions/{quote(position_id, safe='')}/close",
+            {"client_order_id": close_id, "type": "market",
+             "expected_price": float(Decimal(str(close_price)))},
+            idempotency_key=close_id,
+        )
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            if _one_market_position(api) is None:
+                break
+            time.sleep(1)
+        else:
+            raise BotError("Close was submitted, but the old position is still open; no reverse order sent.")
+        account = api.get(f"/v1/accounts/{quote(api.account_id, safe='')}")
+
+    risk = account.get("risk")
+    if not isinstance(risk, dict) or risk.get("marks_complete") is not True:
+        raise BotError("Account risk snapshot is incomplete; refusing to size a new position.")
+    available = Decimal(str(risk.get("available_balance", 0)))
+    initial_quote = _quote(api)
+    mid = initial_quote.get("mid")
+    if mid is None:
+        raise BotError("No valid execution midpoint is available to size the new position.")
+    price = Decimal(str(mid))
+    step = Decimal(str(market.get("size_step", 0)))
+    minimum = Decimal(str(market.get("min_size", 0)))
+    minimum_notional = Decimal(str(market.get("min_notional", 0)))
+    size = size_for_equity(available, price, step)
+    if size < minimum or size * price < minimum_notional:
+        raise BotError("Available collateral does not meet market minimum size or notional.")
+    firm_quote = _quote(api, side, size)
+    if firm_quote.get("fillable") is not True:
+        raise BotError("The execution quote says this full-balance order is not fillable.")
+    order = _submit_order(api, signal, side, size, price)
+    return f"Submitted sandbox {desired} market order for {size} BTC (order {order.get('id', 'accepted')})."
+
+
+def main() -> int:
+    try:
+        signal = latest_signal()
+        direction = "LONG" if signal.direction == 1 else "SHORT"
+        print(f"Confirmed 5m Kalman direction: {direction}; bar close: {signal.bar_close_time}")
+        if os.environ.get("ENABLE_SANDBOX_TRADING", "").lower() != "true":
+            print("Trading disabled: set the ENABLE_SANDBOX_TRADING Actions secret to true to enable sandbox orders.")
+            return 0
+        api_key = os.environ.get("MFP_API_KEY", "")
+        account_id = os.environ.get("MFP_ACCOUNT_ID", "")
+        if not api_key or not account_id:
+            raise BotError("Set MFP_API_KEY and MFP_ACCOUNT_ID as Actions secrets before enabling trading.")
+        api = SandboxApi(api_key, account_id)
+        print(trade_signal(api, signal))
+        return 0
+    except BotError as exc:
+        print(f"Stopped safely: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

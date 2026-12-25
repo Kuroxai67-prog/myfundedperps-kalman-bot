@@ -1,0 +1,147 @@
+import unittest
+from decimal import Decimal
+
+from bot.trader import BotError, SandboxApi, Signal, size_for_equity, trade_signal
+
+
+class TraderSafetyTests(unittest.TestCase):
+    def test_sandbox_rejects_non_test_key(self) -> None:
+        with self.assertRaisesRegex(BotError, "fp_test_"):
+            SandboxApi("not-a-real-key", "account")
+
+    def test_position_size_uses_available_balance_and_rounds_down(self) -> None:
+        self.assertEqual(
+            size_for_equity(Decimal("1000"), Decimal("60000"), Decimal("0.001")),
+            Decimal("0.016"),
+        )
+
+    def test_invalid_size_inputs_fail_closed(self) -> None:
+        for balance, price, step in [
+            (Decimal("0"), Decimal("1"), Decimal("0.001")),
+            (Decimal("1"), Decimal("0"), Decimal("0.001")),
+            (Decimal("1"), Decimal("1"), Decimal("0")),
+        ]:
+            with self.subTest(balance=balance, price=price, step=step):
+                with self.assertRaises(BotError):
+                    size_for_equity(balance, price, step)
+
+    def test_flat_account_submits_sandbox_order_for_current_direction(self) -> None:
+        class FakeApi:
+            account_id = "sandbox-account"
+
+            def __init__(self):
+                self.orders = []
+
+            def get(self, path, *, params=None):
+                if path.startswith("/v1/accounts/"):
+                    return {
+                        "status": "active",
+                        "risk": {"marks_complete": True, "available_balance": 1000},
+                    }
+                if path.startswith("/v1/markets/") and path.endswith("/quote"):
+                    if params:
+                        return {"status": "ok", "fillable": True}
+                    return {"status": "ok", "mid": 60000}
+                if path.startswith("/v1/markets/"):
+                    return {
+                        "market_id": "binance|BTCUSDT",
+                        "provider": "binance",
+                        "trading_enabled": True,
+                        "max_leverage": 20,
+                        "size_step": "0.001",
+                        "min_size": "0.001",
+                        "min_notional": 10,
+                    }
+                if path == "/v1/positions":
+                    return []
+                if path == "/v1/orders":
+                    return []
+                self.fail(f"Unexpected API read: {path}")
+
+            def post(self, path, body, idempotency_key):
+                self.orders.append((path, body, idempotency_key))
+                return {"id": "test-order"}
+
+            @staticmethod
+            def fail(message):
+                raise AssertionError(message)
+
+        api = FakeApi()
+        message = trade_signal(
+            api,
+            Signal(direction=1, bar_close_time=123456, price=Decimal("60000")),
+        )
+
+        self.assertIn("sandbox long market order", message)
+        self.assertEqual(len(api.orders), 1)
+        path, body, key = api.orders[0]
+        self.assertEqual(path, "/v1/orders")
+        self.assertEqual(body["side"], "buy")
+        self.assertEqual(body["size"], 0.016)
+        self.assertEqual(body["leverage"], 1)
+        self.assertEqual(body["margin_mode"], "cross")
+        self.assertEqual(key, "kalman-123456-buy")
+
+    def test_opposite_signal_closes_then_reverses_position(self) -> None:
+        class FakeApi:
+            account_id = "sandbox-account"
+
+            def __init__(self):
+                self.position = {
+                    "id": "position-1",
+                    "market_id": "binance|BTCUSDT",
+                    "side": "long",
+                    "leverage": 1,
+                    "margin_mode": "cross",
+                    "status": "open",
+                }
+                self.mutations = []
+
+            def get(self, path, *, params=None):
+                if path.startswith("/v1/accounts/"):
+                    return {
+                        "status": "active",
+                        "risk": {"marks_complete": True, "available_balance": 1000},
+                    }
+                if path.startswith("/v1/markets/") and path.endswith("/quote"):
+                    if params:
+                        return {"status": "ok", "fillable": True}
+                    return {"status": "ok", "mid": 60000}
+                if path.startswith("/v1/markets/"):
+                    return {
+                        "market_id": "binance|BTCUSDT",
+                        "provider": "binance",
+                        "trading_enabled": True,
+                        "max_leverage": 20,
+                        "size_step": "0.001",
+                        "min_size": "0.001",
+                        "min_notional": 10,
+                    }
+                if path == "/v1/positions":
+                    return [self.position] if self.position else []
+                if path == "/v1/orders":
+                    return []
+                raise AssertionError(f"Unexpected API read: {path}")
+
+            def post(self, path, body, idempotency_key):
+                self.mutations.append((path, body, idempotency_key))
+                if path.endswith("/close"):
+                    self.position = None
+                return {"id": f"test-order-{len(self.mutations)}"}
+
+        api = FakeApi()
+        message = trade_signal(
+            api,
+            Signal(direction=-1, bar_close_time=654321, price=Decimal("60000")),
+        )
+
+        self.assertIn("sandbox short market order", message)
+        self.assertEqual(len(api.mutations), 2)
+        self.assertTrue(api.mutations[0][0].endswith("/position-1/close"))
+        self.assertEqual(api.mutations[1][0], "/v1/orders")
+        self.assertEqual(api.mutations[1][1]["side"], "sell")
+        self.assertEqual(api.mutations[1][1]["margin_mode"], "cross")
+
+
+if __name__ == "__main__":
+    unittest.main()

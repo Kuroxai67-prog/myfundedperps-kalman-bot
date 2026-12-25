@@ -9,27 +9,36 @@ changes. Compass/majority signals and higher timeframes are not entry rules.
 
 - `bot/kalman.py` implements the indicator's level, velocity, ATR, and
   direction calculation using its Pine Script defaults.
-- The tests check startup, ATR warm-up, and direction reversals.
-- GitHub Actions runs those tests on pushes, pull requests, and manual runs.
-- **No API client or order placement is enabled.** The official API site was
-  unreachable during setup, so endpoint and market details still need
-  verification before any account can be connected.
+- The tests check startup, ATR warm-up, direction reversals, and sandbox-only
+  account sizing guards.
+- GitHub Actions runs tests on pushes, pull requests, and manual runs. A
+  separate scheduled workflow provides best-effort sandbox execution.
+- The trading runner is hard-coded to the sandbox host and rejects live-key
+  prefixes. Order execution is opt-in and requires a separate enable secret.
 
 ## Important: GitHub Actions is not a 24/7 trading server
 
 GitHub Actions runs short, temporary jobs. Scheduled workflows can start late,
 and a five-minute schedule cannot guarantee action at each candle close. It
-also does not keep a WebSocket connection alive between jobs. It is suitable
-for testing this project, but not a dependable way to execute a strategy that
-must react to every 5-minute candle.
+does not keep a WebSocket connection alive between jobs, and the bot can only
+reconcile the latest confirmed direction when a job starts; it cannot guarantee
+execution of every intermediate flip if Actions is delayed or unavailable.
 
 ## Safety
 
 Never put an API key, account ID, or `.env` file in this public repository or in
-chat. If API access is added later, use a sandbox-only key with the minimum
-permissions available and store it in GitHub Actions secrets. Do not enable live
-trading without separately reviewing the API contract, order sizing, and
-failure/recovery behavior.
+chat. In the repository, open **Settings → Secrets and variables → Actions** and
+add these repository secrets:
+
+- `MFP_API_KEY`: your sandbox key (must begin with `fp_test_`)
+- `MFP_ACCOUNT_ID`: the sandbox account ID
+- `ENABLE_SANDBOX_TRADING`: set to `true` only when you want scheduled jobs to
+  submit sandbox orders. Leave it unset or set it to another value for signal
+  logging without trades.
+
+Only trusted people should have write access to this public repository: a person
+able to change its workflow could potentially expose configured secrets.
+The bot refuses live API keys and uses only the sandbox API host.
 
 Using 100% of available equity at 1x cross margin can still lose the account's
 equity. Fees, funding, slippage, and liquidation rules apply. This project does
@@ -43,9 +52,20 @@ Requires Python 3.11 or later; no third-party packages are needed.
 python -m unittest discover -s tests -v
 ```
 
-## Before sandbox API integration
+## Trading behavior and limitations
 
-We still need to verify the exact API market ID, candle feed and candle-close
-semantics, account/position endpoints, order sizing rules, and sandbox key
-behavior against MyFundedPerps' official documentation. Do not share API keys
-or account credentials in an issue or chat message.
+The strategy uses closed Binance BTCUSDT perpetual 5-minute candles, the
+indicator defaults, and the latest confirmed direction. It opens in that
+direction when flat and closes/reverses when an opposite direction is observed.
+Execution uses MyFundedPerps sandbox market/account/position/order endpoints,
+1x cross margin, and sizes from the account's available balance rounded down to
+the market size step. It does not add a stop-loss, indicator filter, or
+confirmation delay. A full-balance order can still be rejected if fees or
+provider rules require additional collateral.
+
+The official docs were unavailable during implementation, so the runner's API
+paths and schemas were cross-checked against an indexed OpenAPI copy and an
+independent connector reference, not verified against the live official spec.
+The sandbox workflow is **not active until all three secrets above are set**.
+Review the API contract and the initial Actions logs before relying on it. Never
+share API keys or account credentials in an issue or chat message.
